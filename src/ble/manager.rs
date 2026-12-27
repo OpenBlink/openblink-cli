@@ -111,7 +111,7 @@ async fn scan_adapter(
         .await?;
         Ok(peripherals
             .into_iter()
-            .filter(|peripheral| observed.contains(&peripheral.id())))
+            .filter(move |peripheral| observed.contains(&peripheral.id())))
     }
     .await;
     let cleanup = bounded(OPERATION_TIMEOUT, "stop BLE scan", adapter.stop_scan()).await;
