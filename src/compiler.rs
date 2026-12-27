@@ -1,4 +1,5 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::Mutex;
 
 use thiserror::Error;
 
@@ -10,6 +11,8 @@ pub enum CompileError {
     Mruby(String),
     #[error("internal compiler error: mruby returned invalid bytecode output")]
     InvalidOutput,
+    #[error("internal compiler error: mruby compiler lock poisoned")]
+    LockPoisoned,
 }
 
 struct MrbcBuf(*mut u8);
@@ -37,6 +40,9 @@ extern "C" {
 
 const OPENBLINK_MRBC_NO_EXT_OPS: u8 = 0x01;
 const OPENBLINK_MRBC_NO_OPTIMIZE: u8 = 0x02;
+
+// mruby 4.1's Prism allocator shares a process-global arena.
+static COMPILER_LOCK: Mutex<()> = Mutex::new(());
 
 /// Optional mruby compiler switches, mirroring `mrbc` flags added in mruby 4.0.
 ///
@@ -98,18 +104,23 @@ pub fn compile_ruby(
     let mut out_len: usize = 0;
     let mut err_msg: *mut c_char = std::ptr::null_mut();
 
-    // SAFETY: we pass valid pointers/lengths; the source need not be NUL
-    // terminated because the length is provided explicitly.
-    let rc = unsafe {
-        openblink_mrbc_compile(
-            source.as_ptr() as *const c_char,
-            source.len(),
-            c_filename.as_ptr(),
-            options.flags(),
-            &mut out_buf,
-            &mut out_len,
-            &mut err_msg,
-        )
+    let rc = {
+        let _lock = COMPILER_LOCK
+            .lock()
+            .map_err(|_| CompileError::LockPoisoned)?;
+        // SAFETY: we pass valid pointers/lengths; the source need not be NUL
+        // terminated because the length is provided explicitly.
+        unsafe {
+            openblink_mrbc_compile(
+                source.as_ptr() as *const c_char,
+                source.len(),
+                c_filename.as_ptr(),
+                options.flags(),
+                &mut out_buf,
+                &mut out_len,
+                &mut err_msg,
+            )
+        }
     };
     let output = MrbcBuf(out_buf);
 
@@ -138,6 +149,25 @@ pub fn compile_ruby(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiles_concurrent_requests() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let start = &start;
+            for i in 0..4 {
+                scope.spawn(move || {
+                    let source = format!("puts 'thread {i}'\n").repeat(100);
+                    start.wait();
+                    for _ in 0..16 {
+                        let bytes =
+                            compile_ruby(&source, "test.rb", CompileOptions::default()).unwrap();
+                        assert!(bytes.starts_with(b"RITE"));
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn compiles_valid_program() {
