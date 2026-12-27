@@ -8,6 +8,7 @@
 //! notification flow described by `openblink-webide`
 //! (`public_html/js/ble-protocol.js`).
 
+use std::collections::{hash_map::Entry, HashMap};
 use std::future::Future;
 use std::ops::AsyncFnOnce;
 use std::pin::Pin;
@@ -190,7 +191,32 @@ async fn discover(duration: Duration) -> Result<Vec<(DeviceInfo, Peripheral)>> {
     for error in errors {
         tracing::warn!("{error}");
     }
-    Ok(devices)
+    Ok(deduplicate_sightings(devices))
+}
+
+fn deduplicate_sightings<T>(devices: Vec<(DeviceInfo, T)>) -> Vec<(DeviceInfo, T)> {
+    let mut indices = HashMap::new();
+    let mut unique: Vec<(DeviceInfo, T)> = Vec::new();
+    for sighting in devices {
+        let info = &sighting.0;
+        let identity = (
+            info.address == ZERO_ADDRESS,
+            info.display_address().to_ascii_lowercase(),
+        );
+        match indices.entry(identity) {
+            Entry::Vacant(entry) => {
+                entry.insert(unique.len());
+                unique.push(sighting);
+            }
+            Entry::Occupied(entry) => {
+                let previous = &mut unique[*entry.get()];
+                if info.rssi > previous.0.rssi {
+                    *previous = sighting;
+                }
+            }
+        }
+    }
+    unique
 }
 
 pub async fn scan(duration: Duration) -> Result<Vec<DeviceInfo>> {
@@ -496,6 +522,38 @@ mod tests {
             },
             (),
         )
+    }
+
+    #[test]
+    fn duplicate_sightings_of_one_board_keep_the_strongest_rssi() {
+        let mut weak = device(Some("OpenBlink"), "AA:BB:CC:DD:EE:01", "adapter-1");
+        weak.0.rssi = Some(-85);
+        let mut strong = device(Some("OpenBlink"), "aa:bb:cc:dd:ee:01", "adapter-2");
+        strong.0.rssi = Some(-55);
+        let no_rssi = device(Some("OpenBlink"), "AA:BB:CC:DD:EE:01", "adapter-3");
+
+        let unique = deduplicate_sightings(vec![no_rssi, strong, weak]);
+        assert_eq!(unique.len(), 1);
+        assert_eq!(select_device(&unique, None).unwrap().0.id, "adapter-2");
+        assert_eq!(
+            select_device(&unique, Some("OpenBlink")).unwrap().0.rssi,
+            Some(-55)
+        );
+    }
+
+    #[test]
+    fn deduplicates_by_id_when_no_address_is_available() {
+        let weaker = device(None, ZERO_ADDRESS, "board-1");
+        let mut stronger = device(None, ZERO_ADDRESS, "board-1");
+        stronger.0.rssi = Some(-80);
+        let other = device(None, ZERO_ADDRESS, "board-2");
+
+        let unique = deduplicate_sightings(vec![weaker, stronger, other]);
+        assert_eq!(unique.len(), 2);
+        assert_eq!(
+            select_device(&unique, Some("board-1")).unwrap().0.rssi,
+            Some(-80)
+        );
     }
 
     #[test]
