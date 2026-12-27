@@ -256,6 +256,29 @@ fn compile_cleans_up_temporary_output_when_replacement_fails() {
 }
 
 #[test]
+fn blank_device_selectors_fail_before_reading_or_discovering() {
+    let dir = tempfile::tempdir().unwrap();
+    for selector in ["", " \t"] {
+        for command in [
+            &["blink", "missing.rb"][..],
+            &["console"],
+            &["reload"],
+            &["reset"],
+        ] {
+            let mut args = command.to_vec();
+            args.extend(["--device", selector]);
+            let output = openblink(dir.path(), &args);
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert_error(
+                output,
+                2,
+                "device selector must not be empty or whitespace-only",
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_slots_are_clap_errors_before_reading_or_discovering() {
     let dir = tempfile::tempdir().unwrap();
     for args in [

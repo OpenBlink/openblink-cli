@@ -33,24 +33,28 @@ pub async fn run(
     );
 
     // 2. Discover and connect to the device.
-    let adapter = manager::first_adapter().await?;
     let spinner = ProgressBar::new_spinner();
     spinner.set_message("Searching for device...");
     spinner.enable_steady_tick(Duration::from_millis(100));
 
-    let peripheral = manager::find_device(&adapter, timeout, device).await?;
-    spinner.set_message("Connecting...");
-    let conn = manager::Connection::open(peripheral).await?;
+    let result = async {
+        let peripheral = manager::find_device(timeout, device).await?;
+        spinner.set_message("Connecting...");
+
+        // 3. Transfer the bytecode and reLoad.
+        manager::run_session(peripheral, async |conn| {
+            spinner.finish_and_clear();
+            let t1 = Instant::now();
+            let outcome = transfer::transfer(conn, &bytecode, slot, Duration::from_secs(3)).await?;
+            Ok::<_, anyhow::Error>((outcome, t1.elapsed().as_millis()))
+        })
+        .await
+    }
+    .await;
     spinner.finish_and_clear();
 
-    // 3. Transfer the bytecode and reLoad.
-    let t1 = Instant::now();
-    let result = transfer::transfer(&conn, &bytecode, slot, Duration::from_secs(3)).await;
-    let transfer_ms = t1.elapsed().as_millis();
-
-    conn.disconnect().await;
-
-    match result? {
+    let (outcome, transfer_ms) = result?;
+    match outcome {
         TransferOutcome::Acknowledged => {
             println!("Transferred and reload sent in {transfer_ms} ms (OK slot:{slot})");
         }

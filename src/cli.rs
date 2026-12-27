@@ -2,6 +2,14 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+fn parse_device(value: &str) -> Result<String, &'static str> {
+    if value.trim().is_empty() {
+        Err("device selector must not be empty or whitespace-only")
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "openblink",
@@ -30,8 +38,8 @@ pub enum Command {
     Blink {
         /// Ruby source file to build and blink.
         file: PathBuf,
-        /// Target device name or address (defaults to the first OpenBlink found).
-        #[arg(long)]
+        /// Target device name, address, or ID (optional if only one device is found).
+        #[arg(long, value_parser = parse_device)]
         device: Option<String>,
         /// Program slot to write (1 or 2).
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
@@ -61,15 +69,15 @@ pub enum Command {
 
     /// Connect to a device and stream Console output until Ctrl-C.
     Console {
-        /// Target device name or address (defaults to the first OpenBlink found).
-        #[arg(long)]
+        /// Target device name, address, or ID (optional if only one device is found).
+        #[arg(long, value_parser = parse_device)]
         device: Option<String>,
     },
 
     /// Send a reset (R) command to the device.
     Reset {
-        /// Target device name or address (defaults to the first OpenBlink found).
-        #[arg(long)]
+        /// Target device name, address, or ID (optional if only one device is found).
+        #[arg(long, value_parser = parse_device)]
         device: Option<String>,
         /// Optional slot to reset.
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
@@ -78,8 +86,8 @@ pub enum Command {
 
     /// Send a reLoad (L) command to the device.
     Reload {
-        /// Target device name or address (defaults to the first OpenBlink found).
-        #[arg(long)]
+        /// Target device name, address, or ID (optional if only one device is found).
+        #[arg(long, value_parser = parse_device)]
         device: Option<String>,
     },
 }
