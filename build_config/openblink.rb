@@ -17,6 +17,9 @@ MRuby::Build.new('host') do |conf|
   toolchain = ENV['MRUBY_TOOLCHAIN']
   if toolchain && !toolchain.empty?
     conf.toolchain toolchain.to_sym
+    # mruby 4.1.1 interpolates mrbc output paths into a String#sub replacement.
+    # Keep numeric path components from being treated as backreferences.
+    conf.file_separator = '/' if toolchain == 'visualcpp'
   else
     conf.toolchain
   end
