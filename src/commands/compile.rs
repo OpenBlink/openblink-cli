@@ -62,10 +62,27 @@ fn resolve_destination(input: &Path, output: &Path) -> Result<PathBuf> {
 
 fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<()> {
     let parent = destination.parent().context("output path has no parent")?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".openblink-")
-        .tempfile_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".openblink-");
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+
+        match fs::metadata(destination) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                builder.permissions(fs::Permissions::from_mode(0o666));
+                None
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let mut temporary = builder.tempfile_in(parent)?;
     temporary.write_all(bytes)?;
+    #[cfg(unix)]
+    if let Some(permissions) = permissions {
+        temporary.as_file().set_permissions(permissions)?;
+    }
     temporary.persist(destination)?;
     Ok(())
 }

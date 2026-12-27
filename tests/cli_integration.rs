@@ -103,6 +103,25 @@ fn compile_rejects_output_paths_with_trailing_separators() {
 }
 
 #[test]
+#[cfg(unix)]
+fn compile_uses_normal_creation_permissions_and_preserves_existing_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input.rb");
+    let destination = dir.path().join("input.mrb");
+    fs::write(&source, "puts 1").unwrap();
+    let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+    assert_success(openblink(dir.path(), &["compile", "input.rb"]));
+    assert_eq!(mode(&destination), mode(&source));
+
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_success(openblink(dir.path(), &["compile", "input.rb"]));
+    assert_eq!(mode(&destination), 0o644);
+}
+
+#[test]
 fn compile_supports_options() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("simple.rb"), "a = 1\nb = a + 2\nputs b\n").unwrap();
