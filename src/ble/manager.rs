@@ -23,6 +23,7 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 use super::protocol;
+use super::transfer::{ProgramStatuses, ProgramTransport};
 
 /// Maximum time to wait for a single `connect()` to complete before giving up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -189,7 +190,7 @@ pub struct Connection {
     program: Characteristic,
     console: Characteristic,
     /// Negotiated MTU (device-reported ATT MTU minus 3, or the default).
-    pub mtu: usize,
+    mtu: usize,
 }
 
 impl Connection {
@@ -229,11 +230,6 @@ impl Connection {
         })
     }
 
-    /// Number of payload bytes that fit in a single Data chunk.
-    pub fn payload_size(&self) -> usize {
-        self.mtu - protocol::DATA_HEADER_SIZE
-    }
-
     /// Writes a command to the Program characteristic.
     pub async fn write_program(&self, data: &[u8]) -> Result<()> {
         // Prefer acknowledged writes (ATT Write Request). A Write Without
@@ -265,10 +261,7 @@ impl Connection {
         characteristic: &Characteristic,
         name: &str,
     ) -> Result<bool> {
-        if !characteristic
-            .properties
-            .intersects(CharPropFlags::NOTIFY | CharPropFlags::INDICATE)
-        {
+        if !is_notifiable(characteristic) {
             return Ok(false);
         }
         tokio::time::timeout(SUBSCRIBE_TIMEOUT, self.peripheral.subscribe(characteristic))
@@ -284,12 +277,6 @@ impl Connection {
         self.subscribe_if_notifiable(&self.console, "console").await
     }
 
-    /// Subscribes to Program characteristic status notifications (OK/ERROR).
-    /// Returns whether the characteristic supports notifications.
-    pub async fn subscribe_program(&self) -> Result<bool> {
-        self.subscribe_if_notifiable(&self.program, "program").await
-    }
-
     /// Returns the unified notification stream for all subscribed characteristics.
     pub async fn notifications(
         &self,
@@ -303,6 +290,41 @@ impl Connection {
     /// Disconnects from the device (best effort).
     pub async fn disconnect(&self) {
         let _ = self.peripheral.disconnect().await;
+    }
+}
+
+fn is_notifiable(characteristic: &Characteristic) -> bool {
+    characteristic
+        .properties
+        .intersects(CharPropFlags::NOTIFY | CharPropFlags::INDICATE)
+}
+
+impl ProgramTransport for Connection {
+    fn max_write_len(&self) -> usize {
+        self.mtu
+    }
+
+    async fn program_statuses(&self) -> Result<Option<ProgramStatuses>> {
+        if !is_notifiable(&self.program) {
+            return Ok(None);
+        }
+        let stream = self
+            .notifications()
+            .await?
+            .filter_map(|notification| async move {
+                (notification.uuid == protocol::PROGRAM_CHAR_UUID).then_some(notification.value)
+            });
+        Ok(Some(Box::pin(stream)))
+    }
+
+    async fn subscribe_program(&self) -> Result<()> {
+        self.subscribe_if_notifiable(&self.program, "program")
+            .await?;
+        Ok(())
+    }
+
+    async fn write_program(&self, packet: &[u8]) -> Result<()> {
+        Connection::write_program(self, packet).await
     }
 }
 

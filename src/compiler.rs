@@ -1,4 +1,5 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::Mutex;
 
 use thiserror::Error;
 
@@ -8,6 +9,19 @@ pub enum CompileError {
     EmptyInput,
     #[error("{0}")]
     Mruby(String),
+    #[error("internal compiler error: mruby returned invalid bytecode output")]
+    InvalidOutput,
+    #[error("internal compiler error: mruby compiler lock poisoned")]
+    LockPoisoned,
+}
+
+struct MrbcBuf(*mut u8);
+
+impl Drop for MrbcBuf {
+    fn drop(&mut self) {
+        // SAFETY: this guard only owns pointers returned by the C shim (or null).
+        unsafe { openblink_mrbc_free(self.0.cast()) }
+    }
 }
 
 extern "C" {
@@ -26,6 +40,9 @@ extern "C" {
 
 const OPENBLINK_MRBC_NO_EXT_OPS: u8 = 0x01;
 const OPENBLINK_MRBC_NO_OPTIMIZE: u8 = 0x02;
+
+// mruby 4.1's Prism allocator shares a process-global arena.
+static COMPILER_LOCK: Mutex<()> = Mutex::new(());
 
 /// Optional mruby compiler switches, mirroring `mrbc` flags added in mruby 4.0.
 ///
@@ -87,22 +104,28 @@ pub fn compile_ruby(
     let mut out_len: usize = 0;
     let mut err_msg: *mut c_char = std::ptr::null_mut();
 
-    // SAFETY: we pass valid pointers/lengths; the source need not be NUL
-    // terminated because the length is provided explicitly.
-    let rc = unsafe {
-        openblink_mrbc_compile(
-            source.as_ptr() as *const c_char,
-            source.len(),
-            c_filename.as_ptr(),
-            options.flags(),
-            &mut out_buf,
-            &mut out_len,
-            &mut err_msg,
-        )
+    let rc = {
+        let _lock = COMPILER_LOCK
+            .lock()
+            .map_err(|_| CompileError::LockPoisoned)?;
+        // SAFETY: we pass valid pointers/lengths; the source need not be NUL
+        // terminated because the length is provided explicitly.
+        unsafe {
+            openblink_mrbc_compile(
+                source.as_ptr() as *const c_char,
+                source.len(),
+                c_filename.as_ptr(),
+                options.flags(),
+                &mut out_buf,
+                &mut out_len,
+                &mut err_msg,
+            )
+        }
     };
+    let output = MrbcBuf(out_buf);
 
     if rc != 0 {
-        // SAFETY: on failure the shim sets err_msg to a malloc'd C string (or null).
+        // SAFETY: the shim sets err_msg to a NUL-terminated C string or null.
         let message = unsafe {
             if err_msg.is_null() {
                 "unknown mruby compile error".to_string()
@@ -115,23 +138,36 @@ pub fn compile_ruby(
         return Err(CompileError::Mruby(message));
     }
 
-    // SAFETY: on success the shim sets out_buf/out_len to a malloc'd buffer.
-    let bytes = unsafe {
-        if out_buf.is_null() {
-            Vec::new()
-        } else {
-            let v = std::slice::from_raw_parts(out_buf, out_len).to_vec();
-            openblink_mrbc_free(out_buf as *mut c_void);
-            v
-        }
-    };
+    if output.0.is_null() || out_len == 0 || out_len > isize::MAX as usize {
+        return Err(CompileError::InvalidOutput);
+    }
 
-    Ok(bytes)
+    // SAFETY: on success the shim returns out_len initialized bytes owned by output.
+    Ok(unsafe { std::slice::from_raw_parts(output.0, out_len) }.to_vec())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiles_concurrent_requests() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let start = &start;
+            for i in 0..4 {
+                scope.spawn(move || {
+                    let source = format!("puts 'thread {i}'\n").repeat(100);
+                    start.wait();
+                    for _ in 0..16 {
+                        let bytes =
+                            compile_ruby(&source, "test.rb", CompileOptions::default()).unwrap();
+                        assert!(bytes.starts_with(b"RITE"));
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn compiles_valid_program() {
@@ -204,6 +240,15 @@ mod tests {
             msg.contains("bad.rb"),
             "error should mention the filename: {msg}"
         );
+    }
+
+    #[test]
+    fn can_compile_again_after_syntax_error() {
+        let options = CompileOptions::default();
+        assert!(compile_ruby("def unfinished\n", "test.rb", options).is_err());
+        assert!(compile_ruby("puts 'café'\r\n", "test.rb", options)
+            .unwrap()
+            .starts_with(b"RITE0400"));
     }
 
     #[test]

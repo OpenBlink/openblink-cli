@@ -3,8 +3,8 @@
  *
  * This file does not contain code copied from any third-party project; it only
  * calls mruby's public C API. Memory ownership across the FFI boundary:
- *   - Buffers returned through `out_buf` / `err_msg` are allocated with malloc()
- *     and MUST be released by the caller via `openblink_mrbc_free`.
+ *   - Pointers returned through `out_buf` / `err_msg` MUST be released by the
+ *     caller via `openblink_mrbc_free`, which handles static error messages.
  */
 #include <mruby.h>
 #include <mruby/compile.h>
@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static char syntax_error[] = "syntax error";
 
 static char *
 openblink_strdup(const char *s)
@@ -44,7 +46,7 @@ openblink_strdup(const char *s)
  * `flags` is a bitmask of OPENBLINK_MRBC_* values (0 for the defaults).
  *
  * Returns 0 on success and sets *out_buf (malloc'd, *out_len bytes).
- * Returns non-zero on failure and sets *err_msg (malloc'd C string) to a
+ * Returns non-zero on failure and sets *err_msg (C string or NULL) to a
  * message formatted as "file:line:col: message" for syntax errors.
  */
 int
@@ -85,14 +87,20 @@ openblink_mrbc_compile(const char *src, size_t src_len, const char *filename,
 
   if (p->nerr > 0) {
     struct mrb_parser_message *e = &p->error_buffer[0];
-    const char *msg = e->message ? e->message : "syntax error";
+    const char *msg = e->message ? e->message : syntax_error;
     int needed = snprintf(NULL, 0, "%s:%d:%d: %s", fname, (int)e->lineno, e->column, msg);
-    if (needed < 0) needed = 0;
-    char *buf = (char *)malloc((size_t)needed + 1);
-    if (buf) {
-      snprintf(buf, (size_t)needed + 1, "%s:%d:%d: %s", fname, (int)e->lineno, e->column, msg);
+    *err_msg = syntax_error;
+    if (needed >= 0) {
+      size_t size = (size_t)needed + 1;
+      char *buf = (char *)malloc(size);
+      if (buf) {
+        if (snprintf(buf, size, "%s:%d:%d: %s", fname, (int)e->lineno, e->column, msg) == needed) {
+          *err_msg = buf;
+        } else {
+          free(buf);
+        }
+      }
     }
-    *err_msg = buf ? buf : openblink_strdup("syntax error");
     mrb_parser_free(p);
     mrb_ccontext_free(mrb, c);
     mrb_close(mrb);
@@ -141,7 +149,7 @@ openblink_mrbc_compile(const char *src, size_t src_len, const char *filename,
 void
 openblink_mrbc_free(void *ptr)
 {
-  free(ptr);
+  if (ptr != syntax_error) free(ptr);
 }
 
 const char *
