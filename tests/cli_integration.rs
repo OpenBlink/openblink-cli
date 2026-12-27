@@ -81,6 +81,28 @@ fn compile_creates_and_replaces_rite_output() {
 }
 
 #[test]
+fn compile_rejects_output_paths_with_trailing_separators() {
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("result.mrb");
+    fs::write(dir.path().join("input.rb"), "puts 1").unwrap();
+    fs::write(&destination, b"original").unwrap();
+
+    for separator in ['/', '\\']
+        .into_iter()
+        .filter(|&c| std::path::is_separator(c))
+    {
+        let output = format!("result.mrb{separator}");
+        assert_error(
+            openblink(dir.path(), &["compile", "input.rb", "-o", &output]),
+            1,
+            "output path must not end with a path separator",
+        );
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+    }
+    assert_no_temporary_files(dir.path());
+}
+
+#[test]
 fn compile_supports_options() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("simple.rb"), "a = 1\nb = a + 2\nputs b\n").unwrap();

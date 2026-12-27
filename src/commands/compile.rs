@@ -33,6 +33,9 @@ pub fn run(file: &Path, output: Option<&Path>, options: CompileOptions) -> Resul
 }
 
 fn resolve_destination(input: &Path, output: &Path) -> Result<PathBuf> {
+    if output.to_string_lossy().ends_with(std::path::is_separator) {
+        bail!("output path must not end with a path separator");
+    }
     let name = output.file_name().context("output path must name a file")?;
     let parent = output
         .parent()
