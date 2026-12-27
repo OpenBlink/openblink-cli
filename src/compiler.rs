@@ -8,6 +8,17 @@ pub enum CompileError {
     EmptyInput,
     #[error("{0}")]
     Mruby(String),
+    #[error("internal compiler error: mruby returned invalid bytecode output")]
+    InvalidOutput,
+}
+
+struct MrbcBuf(*mut u8);
+
+impl Drop for MrbcBuf {
+    fn drop(&mut self) {
+        // SAFETY: this guard only owns pointers returned by the C shim (or null).
+        unsafe { openblink_mrbc_free(self.0.cast()) }
+    }
 }
 
 extern "C" {
@@ -100,9 +111,10 @@ pub fn compile_ruby(
             &mut err_msg,
         )
     };
+    let output = MrbcBuf(out_buf);
 
     if rc != 0 {
-        // SAFETY: on failure the shim sets err_msg to a malloc'd C string (or null).
+        // SAFETY: the shim sets err_msg to a NUL-terminated C string or null.
         let message = unsafe {
             if err_msg.is_null() {
                 "unknown mruby compile error".to_string()
@@ -115,18 +127,12 @@ pub fn compile_ruby(
         return Err(CompileError::Mruby(message));
     }
 
-    // SAFETY: on success the shim sets out_buf/out_len to a malloc'd buffer.
-    let bytes = unsafe {
-        if out_buf.is_null() {
-            Vec::new()
-        } else {
-            let v = std::slice::from_raw_parts(out_buf, out_len).to_vec();
-            openblink_mrbc_free(out_buf as *mut c_void);
-            v
-        }
-    };
+    if output.0.is_null() || out_len == 0 || out_len > isize::MAX as usize {
+        return Err(CompileError::InvalidOutput);
+    }
 
-    Ok(bytes)
+    // SAFETY: on success the shim returns out_len initialized bytes owned by output.
+    Ok(unsafe { std::slice::from_raw_parts(output.0, out_len) }.to_vec())
 }
 
 #[cfg(test)]
@@ -204,6 +210,15 @@ mod tests {
             msg.contains("bad.rb"),
             "error should mention the filename: {msg}"
         );
+    }
+
+    #[test]
+    fn can_compile_again_after_syntax_error() {
+        let options = CompileOptions::default();
+        assert!(compile_ruby("def unfinished\n", "test.rb", options).is_err());
+        assert!(compile_ruby("puts 'café'\r\n", "test.rb", options)
+            .unwrap()
+            .starts_with(b"RITE0400"));
     }
 
     #[test]

@@ -1,23 +1,26 @@
 # Third-Party Licenses
 
 `openblink-cli` statically links the [mruby](https://github.com/mruby/mruby)
-interpreter to compile Ruby source into mruby bytecode (`.mrb`). The mruby
-license and its legal notes are reproduced here and are distributed alongside
-every released binary.
+libraries to compile Ruby source into mruby bytecode (`.mrb`). The compiler
+uses the Prism parser. These notices are distributed alongside every released
+binary.
 
 | Component | License | Files |
 |-----------|---------|-------|
 | mruby | MIT (with the additional notes in `LEGAL`) | [`mruby/LICENSE`](./mruby/LICENSE), [`mruby/LEGAL`](./mruby/LEGAL) |
+| mruby compiler (mruby-compiler-prism / mruby-compiler2) | MIT | [`mruby/mruby-compiler-LICENSE`](./mruby/mruby-compiler-LICENSE) |
+| Prism | MIT | [`prism/LICENSE.md`](./prism/LICENSE.md) |
 
-The mruby source is pinned as a git submodule under `vendor/mruby`; the files
-in this directory are copies kept for distribution so the notices travel with
-the compiled binaries.
+The mruby source is pinned under `vendor/mruby`, and Prism is pinned in its
+nested submodule at `vendor/mruby/mrbgems/mruby-compiler/lib/prism`. The files in
+this directory are copies of the upstream notices.
 
 ## Rust dependencies
 
 The remaining dependencies are pulled from crates.io and are licensed under
-permissive terms (predominantly `MIT OR Apache-2.0`, with BSD-3-Clause for
-`btleplug`). A full machine-readable inventory can be regenerated with
+permissive terms (predominantly `MIT OR Apache-2.0`). `btleplug` declares
+MIT, Apache-2.0, and BSD-3-Clause as alternatives. A full machine-readable
+inventory can be regenerated with
 [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) or
 [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny):
 

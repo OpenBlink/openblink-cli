@@ -18,7 +18,7 @@ use std::process::Command;
 /// mruby version the committed golden was produced with. Bumping the mruby
 /// submodule changes the bytecode, so this guard fails loudly and points at the
 /// regeneration command.
-const EXPECTED_MRUBY_VERSION: &str = "mruby 4.0.0";
+const EXPECTED_MRUBY_VERSION: &str = "mruby 4.1.1";
 
 const REGEN_HINT: &str = "UPDATE_GOLDEN=1 cargo test --test bytecode_golden";
 
@@ -78,7 +78,7 @@ fn mrbc_emits_expected_bytecode() {
     let bytes = compile_fixture();
 
     // Regeneration mode: rewrite the golden and skip the comparison.
-    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+    if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
         std::fs::write(golden_path(), &bytes).expect("failed to write the golden file");
         eprintln!(
             "updated golden: {} ({} bytes)",

@@ -115,8 +115,10 @@ openblink blink <file.rb> [--device <name|address>] [--slot <1|2>] [--no-ext-ops
 ```
 
 Compiles `<file.rb>`, transfers the bytecode in MTU-sized chunks, sends the
-program header (length + CRC16 + slot), and issues a reLoad. The default slot
-is `1`.
+program header (length + CRC16 + slot), and waits for the device to acknowledge
+the expected slot before sending reLoad. Write-only firmware still receives
+reLoad, but the CLI reports that acknowledgement is unconfirmed. The default
+slot is `1`.
 
 ### `compile`
 
@@ -124,11 +126,12 @@ is `1`.
 openblink compile <file.rb> [--output <path.mrb>] [--no-ext-ops] [--no-optimize]
 ```
 
-Writes RITE bytecode. When `--output` is omitted, the input path is reused with
-a `.mrb` extension. This command does not use Bluetooth.
+Writes RITE bytecode using an atomic replacement. When `--output` is omitted,
+the input path is reused with a `.mrb` extension. The command refuses to
+overwrite its source file and does not use Bluetooth.
 
-The vendored mruby 4.0 compiler always strips the local-variable section
-(equivalent to `mrbc --remove-lv`) to keep the payload small, and emits
+The vendored mruby 4.1.1 compiler uses Prism. OpenBlink strips the local-variable
+section (equivalent to `mrbc --remove-lv`) to keep the payload small, and emits
 RITE0400 bytecode — devices must run mruby/c 4.0.x built with
 `MRBC_SUPPORT_OP_EXT`. Pass `--no-ext-ops` to forbid OP_EXT1/2/3 extended
 opcodes for firmware built without it, or `--no-optimize` to disable peephole
@@ -167,11 +170,12 @@ connection alive.
 Compile (.rb -> .mrb)
   -> Data    (D): bytecode in MTU-sized chunks
   -> Program (P): total length + CRC16 + target slot
+  -> Status: require OK for the target slot if notifications are supported
   -> reLoad  (L): reload the mruby/c VM
 ```
 
-Because only the VM layer is recycled by the reLoad (`L`) command, the BLE
-connection and console subscription stay active across a Blink.
+The reLoad (`L`) command recycles only the VM. The CLI disconnects after the
+transfer and reload request.
 
 ## BLE protocol
 

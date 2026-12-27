@@ -60,7 +60,14 @@ fn main() {
     );
     let stamp_file = mruby_build_dir.join(".source-stamp");
     if std::fs::read_to_string(&stamp_file).ok().as_deref() != Some(source_stamp.as_str()) {
-        let _ = std::fs::remove_dir_all(&mruby_build_dir);
+        match std::fs::remove_dir_all(&mruby_build_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!(
+                "failed to remove stale mruby build directory {}: {err}",
+                mruby_build_dir.display()
+            ),
+        }
     }
 
     let ruby = env::var("RUBY").unwrap_or_else(|_| "ruby".to_string());

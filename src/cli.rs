@@ -34,7 +34,7 @@ pub enum Command {
         #[arg(long)]
         device: Option<String>,
         /// Program slot to write (1 or 2).
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
         slot: u8,
         /// Disallow OP_EXT1/2/3 extended opcodes (mrbc --no-ext-ops).
         #[arg(long)]
@@ -72,7 +72,7 @@ pub enum Command {
         #[arg(long)]
         device: Option<String>,
         /// Optional slot to reset.
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
         slot: Option<u8>,
     },
 
