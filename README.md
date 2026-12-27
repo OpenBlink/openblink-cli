@@ -6,9 +6,9 @@
 
 A cross-platform command-line tool for [OpenBlink](https://github.com/OpenBlink/openblink)
 devices. `openblink-cli` compiles Ruby (mruby) source to bytecode and
-**Blink**s it to a device over Bluetooth Low Energy in well under a second — no
-rebuild, no reflash, no reboot. The microcontroller never restarts: only the
-mruby/c VM is reloaded, keeping the edit-run loop at the speed of thought.
+**Blink**s it to a device over Bluetooth Low Energy — no firmware rebuild,
+reflash, or reboot. The microcontroller stays running while the mruby/c VM
+reloads.
 
 It brings the OpenBlink *Build & Blink* workflow to your terminal and to CI,
 speaking the same BLE protocol as the WebIDE and the VS Code extension.
@@ -80,7 +80,7 @@ git submodule update --init --recursive
 # 1. Discover nearby devices
 openblink scan
 
-# 2. Build a Ruby file and blink it to the first device found
+# 2. Build and blink when exactly one device is found
 openblink blink examples/blink.rb
 
 # 3. Stream the device console
@@ -105,13 +105,15 @@ openblink scan [--timeout <seconds>]   # default: 10
 ```
 
 Scans all available Bluetooth adapters for the discovery window and lists the
-OpenBlink devices found. Other BLE commands use the same window before
-selecting a device, so a later exact match or an ambiguous match isn't missed.
+OpenBlink devices found. Other BLE commands also wait for the discovery window
+before selecting a device, so they can consider late matches. Discovery takes
+10 seconds by default; the transfer itself can take less than a second,
+depending on the program size and the BLE connection.
 
 ### `blink`
 
 ```sh
-openblink blink <file.rb> [--device <name|address|id>] [--slot <1|2>] [--no-ext-ops] [--no-optimize]
+openblink blink <file.rb> [--device <name|address|id>] [--timeout <seconds>] [--slot <1|2>] [--no-ext-ops] [--no-optimize]
 ```
 
 Compiles `<file.rb>`, transfers the bytecode in MTU-sized chunks, sends the
@@ -128,40 +130,50 @@ openblink compile <file.rb> [--output <path.mrb>] [--no-ext-ops] [--no-optimize]
 
 Writes RITE bytecode using an atomic replacement. When `--output` is omitted,
 the input path is reused with a `.mrb` extension. The command refuses to
-overwrite its source file and does not use Bluetooth.
+overwrite its source file or write to special files such as FIFOs. It does not
+use Bluetooth.
 
 The vendored mruby 4.1.1 compiler uses Prism. OpenBlink strips the local-variable
 section (equivalent to `mrbc --remove-lv`) to keep the payload small, and emits
 RITE0400 bytecode — devices must run mruby/c 4.0.x built with
 `MRBC_SUPPORT_OP_EXT`. Pass `--no-ext-ops` to forbid OP_EXT1/2/3 extended
 opcodes for firmware built without it, or `--no-optimize` to disable peephole
-optimizations when diagnosing codegen issues.
+optimizations when diagnosing codegen issues. Write NUL, Ctrl-D, and Ctrl-Z
+in Ruby strings using escape sequences instead of raw control bytes, which
+could otherwise cause the lexer to stop before the end of the source.
 
 ### `console`
 
 ```sh
-openblink console [--device <name|address|id>]
+openblink console [--device <name|address|id>] [--timeout <seconds>]
 ```
 
 ### `reset` / `reload`
 
 ```sh
-openblink reset [--device <name|address|id>] [--slot <1|2>]
-openblink reload [--device <name|address|id>]
+openblink reset [--device <name|address|id>] [--timeout <seconds>] [--slot <1|2>]
+openblink reload [--device <name|address|id>] [--timeout <seconds>]
 ```
 
 `reset` without `--slot` performs a full reboot; with a slot it resets that
 slot. `reload` issues a reLoad to recycle the mruby/c VM. The CLI attempts to
 disconnect after either command.
 
+### BLE options
+
+| Option | Subcommands | Purpose |
+|--------|-------------|---------|
+| `--device <name\|address\|id>` | `blink`, `console`, `reset`, `reload` | Case-insensitive device selection |
+| `--timeout <seconds>` | `scan`, `blink`, `console`, `reset`, `reload` | Discovery window across all adapters (default: 10 seconds) |
+
+Place these options after the subcommand. Exact matches take priority over
+substring matches. If multiple devices match, the CLI lists the candidates
+instead of connecting to the first one. Without `--device`, the CLI selects a
+device only if exactly one is found. When a platform does not report a
+Bluetooth address, `scan` shows the device ID instead.
+
 ### Global options
 
-- `--device <name|address|id>` — case-insensitive selection. Exact matches take
-  priority over substring matches, and ambiguous matches are rejected. Omit
-  this option only when one device is found. When a platform does not report a
-  Bluetooth address, `scan` shows the device ID instead.
-- `--timeout <seconds>` — discovery window (default: 10). Commands scan across
-  Bluetooth adapters before selecting a device.
 - `-v`, `-vv`, `-vvv` — increase logging verbosity (info, debug, trace).
 - `--version` — print the CLI version and the bundled mruby (`mrbc`) version.
 - `--help` — print help for the CLI or a subcommand.
