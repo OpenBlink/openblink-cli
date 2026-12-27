@@ -10,35 +10,35 @@ use indicatif::ProgressBar;
 use crate::ble::{manager, protocol};
 
 pub async fn run(device: Option<&str>, timeout: Duration) -> Result<()> {
-    let adapter = manager::first_adapter().await?;
-
     let spinner = ProgressBar::new_spinner();
     spinner.set_message("Searching for device...");
     spinner.enable_steady_tick(Duration::from_millis(100));
 
-    let peripheral = manager::find_device(&adapter, timeout, device).await?;
-    let conn = manager::Connection::open(peripheral).await?;
     let result = async {
-        let notifications = conn.notifications().await?;
-        ensure!(
-            conn.subscribe_console().await?,
-            "device console does not support notifications"
-        );
-        spinner.finish_and_clear();
+        let peripheral = manager::find_device(timeout, device).await?;
+        manager::run_session(peripheral, async |conn| {
+            let notifications = conn.notifications().await?;
+            ensure!(
+                conn.subscribe_console().await?,
+                "device console does not support notifications"
+            );
+            spinner.finish_and_clear();
 
-        let chunks = notifications.filter_map(|notification| async move {
-            (notification.uuid == protocol::CONSOLE_CHAR_UUID).then_some(notification.value)
-        });
-        let mut stdout = io::stdout();
-        writeln!(
-            stdout,
-            "Connected. Streaming console output (press Ctrl-C to stop)..."
-        )?;
-        stream_console(chunks, tokio::signal::ctrl_c(), stdout).await
+            let chunks = notifications.filter_map(|notification| async move {
+                (notification.uuid == protocol::CONSOLE_CHAR_UUID).then_some(notification.value)
+            });
+            let mut stdout = io::stdout();
+            writeln!(
+                stdout,
+                "Connected. Streaming console output (press Ctrl-C to stop)..."
+            )?;
+            stream_console(chunks, tokio::signal::ctrl_c(), stdout).await
+        })
+        .await
     }
     .await;
 
-    conn.disconnect().await;
+    spinner.finish_and_clear();
     result
 }
 

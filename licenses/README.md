@@ -18,13 +18,11 @@ this directory are copies of the upstream notices.
 ## Rust dependencies
 
 The remaining dependencies are pulled from crates.io and are licensed under
-permissive terms (predominantly `MIT OR Apache-2.0`). `btleplug` declares
-MIT, Apache-2.0, and BSD-3-Clause as alternatives. A full machine-readable
-inventory can be regenerated with
-[`cargo-about`](https://github.com/EmbarkStudios/cargo-about) or
-[`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny):
+permissive terms (predominantly `MIT OR Apache-2.0`). The locked `btleplug`
+crate declares `MIT OR Apache-2.0 OR BSD-3-Clause` (written with slashes in its
+manifest). To inspect the declared licenses and resolved package graph from
+the repository root:
 
 ```sh
-cargo install cargo-about
-cargo about generate about.hbs > THIRD_PARTY.html
+cargo metadata --locked --format-version 1
 ```

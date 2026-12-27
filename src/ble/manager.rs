@@ -8,18 +8,22 @@
 //! notification flow described by `openblink-webide`
 //! (`public_html/js/ble-protocol.js`).
 
+use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::future::Future;
+use std::hash::Hash;
+use std::ops::AsyncFnOnce;
 use std::pin::Pin;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use btleplug::api::{
     Central, CentralEvent, CentralState, CharPropFlags, Characteristic, Manager as _,
     Peripheral as _, ScanFilter, ValueNotification, WriteType,
 };
-use btleplug::platform::{Adapter, Manager, Peripheral};
-use futures::future::join_all;
+use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
+use futures::future::{join_all, FutureExt};
 use futures::stream::{Stream, StreamExt};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout, Instant};
 use uuid::Uuid;
 
 use super::protocol;
@@ -29,159 +33,323 @@ use super::transfer::{ProgramStatuses, ProgramTransport};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum time to wait for a notification subscription to be confirmed.
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVER_SERVICES_TIMEOUT: Duration = Duration::from_secs(15);
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
+const ZERO_ADDRESS: &str = "00:00:00:00:00:00";
 
 /// Human-readable summary of a discovered peripheral.
-pub struct DiscoveredDevice {
+#[derive(Debug)]
+pub struct DeviceInfo {
     pub name: Option<String>,
     pub address: String,
+    pub id: String,
     pub rssi: Option<i16>,
 }
 
-/// Returns the first available Bluetooth adapter.
-pub async fn first_adapter() -> Result<Adapter> {
-    let manager = Manager::new()
-        .await
-        .context("failed to initialize the BLE manager")?;
-    let adapters = manager
-        .adapters()
-        .await
-        .context("failed to enumerate BLE adapters")?;
-    let adapter = adapters
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("no Bluetooth adapter found"))?;
-    // Fail fast with a clear reason when the adapter exists but is powered
-    // off; a powered-off adapter would otherwise scan forever and find
-    // nothing. `Unknown` (and platforms that cannot report state) proceed.
-    if matches!(adapter.adapter_state().await, Ok(CentralState::PoweredOff)) {
-        return Err(anyhow!("Bluetooth adapter is powered off"));
-    }
-    Ok(adapter)
-}
-
-async fn is_openblink(peripheral: &Peripheral) -> bool {
-    match peripheral.properties().await {
-        Ok(Some(props)) => {
-            props.services.contains(&protocol::SERVICE_UUID)
-                || props
-                    .local_name
-                    .as_deref()
-                    .map(|n| n.starts_with(protocol::NAME_PREFIX))
-                    .unwrap_or(false)
-        }
-        _ => false,
-    }
-}
-
-/// Scans for OpenBlink devices for the given duration.
-pub async fn scan(adapter: &Adapter, timeout: Duration) -> Result<Vec<Peripheral>> {
-    adapter
-        .start_scan(ScanFilter {
-            services: vec![protocol::SERVICE_UUID],
-        })
-        .await
-        .context("failed to start BLE scan")?;
-    sleep(timeout).await;
-    let peripherals = adapter
-        .peripherals()
-        .await
-        .context("failed to read scan results")?;
-    let _ = adapter.stop_scan().await;
-
-    let checks = peripherals.into_iter().map(|p| async move {
-        if is_openblink(&p).await {
-            Some(p)
+impl DeviceInfo {
+    pub fn display_address(&self) -> &str {
+        if self.address == ZERO_ADDRESS {
+            &self.id
         } else {
-            None
-        }
-    });
-    Ok(join_all(checks).await.into_iter().flatten().collect())
-}
-
-/// Reads a human-readable description of a peripheral.
-pub async fn describe(peripheral: &Peripheral) -> DiscoveredDevice {
-    let props = peripheral.properties().await.ok().flatten();
-    DiscoveredDevice {
-        name: props.as_ref().and_then(|p| p.local_name.clone()),
-        address: peripheral.address().to_string(),
-        rssi: props.as_ref().and_then(|p| p.rssi),
-    }
-}
-
-/// Returns whether a device identified by `name`/`address` matches `selector`.
-/// `None` matches any device; otherwise the name (substring) or the address
-/// (case-insensitive) must match.
-fn matches_selector(name: Option<&str>, address: &str, selector: Option<&str>) -> bool {
-    match selector {
-        None => true,
-        Some(sel) => {
-            name.map(|n| n.contains(sel)).unwrap_or(false) || address.eq_ignore_ascii_case(sel)
+            &self.address
         }
     }
-}
 
-async fn candidate_matches(peripheral: &Peripheral, selector: Option<&str>) -> bool {
-    if !is_openblink(peripheral).await {
-        return false;
+    fn identifiers(&self) -> impl Iterator<Item = &str> {
+        self.name
+            .as_deref()
+            .into_iter()
+            .chain((self.address != ZERO_ADDRESS).then_some(self.address.as_str()))
+            .chain([self.id.as_str()])
     }
-    let info = describe(peripheral).await;
-    matches_selector(info.name.as_deref(), &info.address, selector)
 }
 
-/// Scans and selects a device, returning as soon as a match is discovered
-/// instead of waiting out the full scan window. When `selector` is `None`, the
-/// first OpenBlink device is returned; otherwise the name (substring) or
-/// address is matched. `timeout` bounds the total discovery time.
-pub async fn find_device(
-    adapter: &Adapter,
-    timeout: Duration,
-    selector: Option<&str>,
-) -> Result<Peripheral> {
-    // Subscribe to adapter events before scanning so no discovery is missed.
-    let mut events = adapter
-        .events()
+async fn bounded<T>(
+    duration: Duration,
+    action: &str,
+    operation: impl Future<Output = btleplug::Result<T>>,
+) -> Result<T> {
+    timeout(duration, operation)
         .await
-        .context("failed to open the BLE event stream")?;
-    adapter
-        .start_scan(ScanFilter {
-            services: vec![protocol::SERVICE_UUID],
-        })
-        .await
-        .context("failed to start BLE scan")?;
+        .with_context(|| format!("timed out after {duration:?} while attempting to {action}"))?
+        .with_context(|| format!("failed to {action}"))
+}
 
-    let result = tokio::time::timeout(timeout, async {
-        // Devices already known to the adapter never re-emit DeviceDiscovered.
-        if let Ok(known) = adapter.peripherals().await {
-            for p in known {
-                if candidate_matches(&p, selector).await {
-                    return Ok(p);
-                }
-            }
-        }
-        while let Some(event) = events.next().await {
-            let id = match event {
-                CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) => id,
-                CentralEvent::ServicesAdvertisement { id, .. } => id,
-                _ => continue,
-            };
-            if let Ok(p) = adapter.peripheral(&id).await {
-                if candidate_matches(&p, selector).await {
-                    return Ok(p);
-                }
-            }
-        }
-        Err(anyhow!("the BLE event stream ended unexpectedly"))
-    })
+async fn scan_adapter(
+    adapter: Adapter,
+    duration: Duration,
+) -> Result<Vec<(DeviceInfo, Peripheral)>> {
+    if matches!(
+        timeout(OPERATION_TIMEOUT, adapter.adapter_state()).await,
+        Ok(Ok(CentralState::PoweredOff))
+    ) {
+        bail!("Bluetooth adapter is powered off");
+    }
+
+    let mut events = bounded(
+        OPERATION_TIMEOUT,
+        "open the BLE event stream",
+        adapter.events(),
+    )
+    .await?;
+    discard_queued_events(&mut events)?;
+    let result = async {
+        bounded(
+            OPERATION_TIMEOUT,
+            "start BLE scan",
+            adapter.start_scan(ScanFilter {
+                services: vec![protocol::SERVICE_UUID],
+            }),
+        )
+        .await?;
+        let observed = collect_sightings(events.map(advertised_device), sleep(duration)).await?;
+        let peripherals = bounded(
+            OPERATION_TIMEOUT,
+            "read scan results",
+            adapter.peripherals(),
+        )
+        .await?;
+        Ok(peripherals
+            .into_iter()
+            .filter(move |peripheral| observed.contains(&peripheral.id())))
+    }
     .await;
-    let _ = adapter.stop_scan().await;
+    let cleanup = bounded(OPERATION_TIMEOUT, "stop BLE scan", adapter.stop_scan()).await;
+    let peripherals = match result {
+        Ok(peripherals) => {
+            cleanup?;
+            peripherals
+        }
+        Err(err) => {
+            if let Err(cleanup_err) = cleanup {
+                tracing::warn!(error = %cleanup_err, "BLE scan cleanup failed");
+            }
+            return Err(err);
+        }
+    };
+    Ok(join_all(peripherals.into_iter().map(describe_openblink))
+        .await
+        .into_iter()
+        .flatten()
+        .collect())
+}
 
-    match result {
-        Ok(found) => found,
-        Err(_) => Err(match selector {
-            Some(sel) => anyhow!("no OpenBlink device matched '{sel}' within {timeout:?}"),
-            None => anyhow!("no OpenBlink devices found within {timeout:?}"),
-        }),
+fn discard_queued_events(events: &mut (impl Stream + Unpin)) -> Result<()> {
+    // BlueZ prepends synthesized discovery and service events for cached devices.
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    while let Some(event) = events.next().now_or_never() {
+        if event.is_none() {
+            bail!("the BLE event stream ended before scanning");
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out draining events queued before scanning");
+        }
     }
+    Ok(())
+}
+
+fn advertised_device(event: CentralEvent) -> Option<PeripheralId> {
+    match event {
+        CentralEvent::DeviceDiscovered(id)
+        | CentralEvent::DeviceUpdated(id)
+        | CentralEvent::ServicesAdvertisement { id, .. }
+        | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+        | CentralEvent::ServiceDataAdvertisement { id, .. } => Some(id),
+        // For already-known BlueZ devices, RSSI property changes can be the
+        // only scan event. BlueZ's read_rssi API does not emit this event.
+        #[cfg(target_os = "linux")]
+        CentralEvent::RssiUpdate { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
+async fn collect_sightings<Id: Eq + Hash>(
+    events: impl Stream<Item = Option<Id>>,
+    end_of_scan: impl Future<Output = ()>,
+) -> Result<HashSet<Id>> {
+    tokio::pin!(events, end_of_scan);
+    let mut observed = HashSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut end_of_scan => return Ok(observed),
+            event = events.next() => match event {
+                Some(Some(id)) => { observed.insert(id); }
+                Some(None) => {}
+                None => bail!("the BLE event stream ended during scanning"),
+            },
+        }
+    }
+}
+
+async fn describe_openblink(peripheral: Peripheral) -> Option<(DeviceInfo, Peripheral)> {
+    let props = bounded(
+        OPERATION_TIMEOUT,
+        "read peripheral properties",
+        peripheral.properties(),
+    )
+    .await
+    .ok()??;
+    if !props.services.contains(&protocol::SERVICE_UUID)
+        && !props
+            .local_name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(protocol::NAME_PREFIX))
+    {
+        return None;
+    }
+    let info = DeviceInfo {
+        name: props.local_name,
+        address: peripheral.address().to_string(),
+        id: peripheral.id().to_string(),
+        rssi: props.rssi,
+    };
+    Some((info, peripheral))
+}
+
+async fn discover(duration: Duration) -> Result<Vec<(DeviceInfo, Peripheral)>> {
+    let manager = bounded(
+        OPERATION_TIMEOUT,
+        "initialize the BLE manager",
+        Manager::new(),
+    )
+    .await?;
+    let adapters = bounded(
+        OPERATION_TIMEOUT,
+        "enumerate BLE adapters",
+        manager.adapters(),
+    )
+    .await?;
+    if adapters.is_empty() {
+        bail!("no Bluetooth adapter found");
+    }
+
+    let mut devices = Vec::new();
+    let mut errors = Vec::new();
+    let mut scanned = false;
+    for (index, result) in join_all(
+        adapters
+            .into_iter()
+            .map(|adapter| scan_adapter(adapter, duration)),
+    )
+    .await
+    .into_iter()
+    .enumerate()
+    {
+        match result {
+            Ok(found) => {
+                devices.extend(found);
+                scanned = true;
+            }
+            Err(err) => errors.push(format!("adapter {}: {err:#}", index + 1)),
+        }
+    }
+    if !scanned {
+        bail!("failed to scan Bluetooth adapters: {}", errors.join("; "));
+    }
+    for error in errors {
+        tracing::warn!("{error}");
+    }
+    Ok(deduplicate_sightings(devices))
+}
+
+fn deduplicate_sightings<T>(devices: Vec<(DeviceInfo, T)>) -> Vec<(DeviceInfo, T)> {
+    let mut indices = HashMap::new();
+    let mut unique: Vec<(DeviceInfo, T)> = Vec::new();
+    for sighting in devices {
+        let info = &sighting.0;
+        let identity = (
+            info.address == ZERO_ADDRESS,
+            info.display_address().to_ascii_lowercase(),
+        );
+        match indices.entry(identity) {
+            Entry::Vacant(entry) => {
+                entry.insert(unique.len());
+                unique.push(sighting);
+            }
+            Entry::Occupied(entry) => {
+                let previous = &mut unique[*entry.get()];
+                if info.rssi > previous.0.rssi {
+                    *previous = sighting;
+                }
+            }
+        }
+    }
+    unique
+}
+
+pub async fn scan(duration: Duration) -> Result<Vec<DeviceInfo>> {
+    Ok(discover(duration)
+        .await?
+        .into_iter()
+        .map(|(info, _)| info)
+        .collect())
+}
+
+fn validate_selector(selector: &str) -> Result<()> {
+    if selector.trim().is_empty() {
+        bail!("device selector must not be empty or whitespace-only");
+    }
+    Ok(())
+}
+
+fn select_device<'a, T>(
+    devices: &'a [(DeviceInfo, T)],
+    selector: Option<&str>,
+) -> Result<&'a (DeviceInfo, T)> {
+    let selector_normalized = selector
+        .map(|selector| {
+            validate_selector(selector)?;
+            Ok::<_, anyhow::Error>(selector.to_lowercase())
+        })
+        .transpose()?;
+
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    for candidate in devices {
+        if let Some(selector) = &selector_normalized {
+            let identifiers: Vec<_> = candidate.0.identifiers().map(str::to_lowercase).collect();
+            if identifiers.contains(selector) {
+                exact.push(candidate);
+            } else if identifiers.iter().any(|name| name.contains(selector)) {
+                partial.push(candidate);
+            }
+        } else {
+            partial.push(candidate);
+        }
+    }
+    let matches = if exact.is_empty() { partial } else { exact };
+    match matches.as_slice() {
+        [device] => Ok(device),
+        [] => Err(match selector {
+            Some(selector) => anyhow!("no OpenBlink device matched '{selector}'"),
+            None => anyhow!("no OpenBlink devices found"),
+        }),
+        _ => {
+            let candidates = matches
+                .into_iter()
+                .map(|(device, _)| {
+                    format!(
+                        "{} ({})",
+                        device.name.as_deref().unwrap_or("(unknown)"),
+                        device.display_address()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("multiple OpenBlink devices matched; use a unique --device: {candidates}");
+        }
+    }
+}
+
+pub async fn find_device(duration: Duration, selector: Option<&str>) -> Result<Peripheral> {
+    if let Some(selector) = selector {
+        validate_selector(selector)?;
+    }
+    let devices = discover(duration).await?;
+    let (_, peripheral) = select_device(&devices, selector)
+        .with_context(|| format!("could not select a device after scanning for {duration:?}"))?;
+    Ok(peripheral.clone())
 }
 
 /// An established connection to an OpenBlink device.
@@ -193,23 +361,51 @@ pub struct Connection {
     mtu: usize,
 }
 
+/// Runs connected work and attempts to disconnect even if setup or work fails.
+pub async fn run_session<T>(
+    peripheral: Peripheral,
+    work: impl AsyncFnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    let result = match Connection::open(&peripheral).await {
+        Ok(connection) => work(&connection).await,
+        Err(err) => Err(err),
+    };
+    if let Err(err) = bounded(
+        OPERATION_TIMEOUT,
+        "disconnect from the device",
+        peripheral.disconnect(),
+    )
+    .await
+    {
+        tracing::warn!(error = %err, "BLE session cleanup failed");
+    }
+    result
+}
+
 impl Connection {
     /// Connects, discovers characteristics and negotiates the MTU.
-    pub async fn open(peripheral: Peripheral) -> Result<Self> {
-        // Connect unless the peripheral is already connected to this session.
-        // The timeout prevents a stuck connect() — e.g. when the device is held
-        // by another central and the connection never completes — from blocking
-        // forever.
-        if !peripheral.is_connected().await.unwrap_or(false) {
-            tokio::time::timeout(CONNECT_TIMEOUT, peripheral.connect())
-                .await
-                .map_err(|_| anyhow!("timed out after {CONNECT_TIMEOUT:?} while connecting"))?
-                .context("failed to connect to the device")?;
+    async fn open(peripheral: &Peripheral) -> Result<Self> {
+        if !bounded(
+            OPERATION_TIMEOUT,
+            "check connection state",
+            peripheral.is_connected(),
+        )
+        .await
+        .unwrap_or(false)
+        {
+            bounded(
+                CONNECT_TIMEOUT,
+                "connect to the device",
+                peripheral.connect(),
+            )
+            .await?;
         }
-        peripheral
-            .discover_services()
-            .await
-            .context("failed to discover GATT services")?;
+        bounded(
+            DISCOVER_SERVICES_TIMEOUT,
+            "discover GATT services",
+            peripheral.discover_services(),
+        )
+        .await?;
 
         let chars = peripheral.characteristics();
         let find = |uuid: Uuid| chars.iter().find(|c| c.uuid == uuid).cloned();
@@ -220,10 +416,10 @@ impl Connection {
             .ok_or_else(|| anyhow!("console characteristic not found on device"))?;
         let mtu_char = find(protocol::MTU_CHAR_UUID);
 
-        let mtu = negotiate_mtu(&peripheral, mtu_char.as_ref()).await;
+        let mtu = negotiate_mtu(peripheral, mtu_char.as_ref()).await;
 
         Ok(Self {
-            peripheral,
+            peripheral: peripheral.clone(),
             program,
             console,
             mtu,
@@ -239,15 +435,13 @@ impl Connection {
         // logs "Ignoring data for unknown channel ID" and drops the program
         // (see zephyrproject-rtos/zephyr#76737). With Write Response each chunk
         // is fully delivered and acknowledged before the next one is sent.
-        let write_type = if self.program.properties.contains(CharPropFlags::WRITE) {
-            WriteType::WithResponse
-        } else {
-            WriteType::WithoutResponse
-        };
-        self.peripheral
-            .write(&self.program, data, write_type)
-            .await
-            .context("BLE write failed")
+        let write_type = program_write_type(self.program.properties)?;
+        bounded(
+            OPERATION_TIMEOUT,
+            "write to the program characteristic",
+            self.peripheral.write(&self.program, data, write_type),
+        )
+        .await
     }
 
     /// Subscribes to `characteristic` only when it advertises NOTIFY or
@@ -264,10 +458,12 @@ impl Connection {
         if !is_notifiable(characteristic) {
             return Ok(false);
         }
-        tokio::time::timeout(SUBSCRIBE_TIMEOUT, self.peripheral.subscribe(characteristic))
-            .await
-            .map_err(|_| anyhow!("timed out subscribing to {name} notifications"))?
-            .with_context(|| format!("failed to subscribe to {name} notifications"))?;
+        bounded(
+            SUBSCRIBE_TIMEOUT,
+            &format!("subscribe to {name} notifications"),
+            self.peripheral.subscribe(characteristic),
+        )
+        .await?;
         Ok(true)
     }
 
@@ -281,15 +477,22 @@ impl Connection {
     pub async fn notifications(
         &self,
     ) -> Result<Pin<Box<dyn Stream<Item = ValueNotification> + Send>>> {
-        self.peripheral
-            .notifications()
-            .await
-            .context("failed to open the notification stream")
+        bounded(
+            OPERATION_TIMEOUT,
+            "open the notification stream",
+            self.peripheral.notifications(),
+        )
+        .await
     }
+}
 
-    /// Disconnects from the device (best effort).
-    pub async fn disconnect(&self) {
-        let _ = self.peripheral.disconnect().await;
+fn program_write_type(properties: CharPropFlags) -> Result<WriteType> {
+    if properties.contains(CharPropFlags::WRITE) {
+        Ok(WriteType::WithResponse)
+    } else if properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE) {
+        Ok(WriteType::WithoutResponse)
+    } else {
+        bail!("device program characteristic does not support writes");
     }
 }
 
@@ -333,7 +536,13 @@ impl ProgramTransport for Connection {
 async fn negotiate_mtu(peripheral: &Peripheral, mtu_char: Option<&Characteristic>) -> usize {
     let mut effective = protocol::DEFAULT_MTU;
     if let Some(c) = mtu_char {
-        if let Ok(value) = peripheral.read(c).await {
+        if let Ok(value) = bounded(
+            OPERATION_TIMEOUT,
+            "read the MTU characteristic",
+            peripheral.read(c),
+        )
+        .await
+        {
             if value.len() >= 2 {
                 let device_mtu = u16::from_le_bytes([value[0], value[1]]) as usize;
                 let reported = device_mtu.saturating_sub(3);
@@ -362,42 +571,189 @@ async fn negotiate_mtu(peripheral: &Peripheral, mtu_char: Option<&Characteristic
 mod tests {
     use super::*;
 
-    #[test]
-    fn selector_none_matches_any_device() {
-        assert!(matches_selector(None, "AA:BB:CC:DD:EE:FF", None));
-        assert!(matches_selector(
-            Some("OpenBlink"),
-            "AA:BB:CC:DD:EE:FF",
-            None
-        ));
+    fn device(name: Option<&str>, address: &str, id: &str) -> (DeviceInfo, ()) {
+        (
+            DeviceInfo {
+                name: name.map(str::to_owned),
+                address: address.to_owned(),
+                id: id.to_owned(),
+                rssi: None,
+            },
+            (),
+        )
     }
 
     #[test]
-    fn selector_matches_name_substring() {
-        assert!(matches_selector(
-            Some("OpenBlink-1234"),
-            "AA:BB:CC:DD:EE:FF",
-            Some("Blink-12")
-        ));
-        assert!(!matches_selector(
-            Some("OpenBlink-1234"),
-            "AA:BB:CC:DD:EE:FF",
-            Some("Other")
-        ));
-        assert!(!matches_selector(None, "AA:BB:CC:DD:EE:FF", Some("Blink")));
+    fn duplicate_sightings_of_one_board_keep_the_strongest_rssi() {
+        let mut weak = device(Some("OpenBlink"), "AA:BB:CC:DD:EE:01", "adapter-1");
+        weak.0.rssi = Some(-85);
+        let mut strong = device(Some("OpenBlink"), "aa:bb:cc:dd:ee:01", "adapter-2");
+        strong.0.rssi = Some(-55);
+        let no_rssi = device(Some("OpenBlink"), "AA:BB:CC:DD:EE:01", "adapter-3");
+
+        let unique = deduplicate_sightings(vec![no_rssi, strong, weak]);
+        assert_eq!(unique.len(), 1);
+        assert_eq!(select_device(&unique, None).unwrap().0.id, "adapter-2");
+        assert_eq!(
+            select_device(&unique, Some("OpenBlink")).unwrap().0.rssi,
+            Some(-55)
+        );
     }
 
     #[test]
-    fn selector_matches_address_case_insensitively() {
-        assert!(matches_selector(
-            None,
-            "AA:BB:CC:DD:EE:FF",
-            Some("aa:bb:cc:dd:ee:ff")
+    fn deduplicates_by_id_when_no_address_is_available() {
+        let weaker = device(None, ZERO_ADDRESS, "board-1");
+        let mut stronger = device(None, ZERO_ADDRESS, "board-1");
+        stronger.0.rssi = Some(-80);
+        let other = device(None, ZERO_ADDRESS, "board-2");
+
+        let unique = deduplicate_sightings(vec![weaker, stronger, other]);
+        assert_eq!(unique.len(), 2);
+        assert_eq!(
+            select_device(&unique, Some("board-1")).unwrap().0.rssi,
+            Some(-80)
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_collects_live_ids_but_discards_pre_scan_events() {
+        let (sender, mut events) = futures::channel::mpsc::unbounded();
+        sender.unbounded_send(Some("cached")).unwrap();
+        discard_queued_events(&mut events).unwrap();
+
+        for event in [None, Some("live"), Some("live")] {
+            sender.unbounded_send(event).unwrap();
+        }
+        let (finished, end_of_scan) = futures::channel::oneshot::channel();
+        let mut finished = Some(finished);
+        let mut count = 0;
+        let events = events.inspect(|_| {
+            count += 1;
+            if count == 3 {
+                finished.take().unwrap().send(()).unwrap();
+            }
+        });
+        let observed = collect_sightings(events, async { end_of_scan.await.unwrap() })
+            .await
+            .unwrap();
+        assert_eq!(observed, HashSet::from(["live"]));
+    }
+
+    #[tokio::test]
+    async fn scan_reports_a_closed_event_stream() {
+        let mut events = futures::stream::empty::<Option<&str>>();
+        assert!(discard_queued_events(&mut events)
+            .unwrap_err()
+            .to_string()
+            .contains("ended before"));
+        let err = collect_sightings(events, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ended during"));
+    }
+
+    #[test]
+    fn rejects_empty_selectors_and_discovery_results() {
+        let devices = [device(None, "AA:BB:CC:DD:EE:FF", "id-1")];
+        for selector in ["", " \t\n"] {
+            assert!(select_device(&devices, Some(selector))
+                .unwrap_err()
+                .to_string()
+                .contains("selector must not be empty"));
+        }
+        assert!(select_device::<()>(&[], None)
+            .unwrap_err()
+            .to_string()
+            .contains("no OpenBlink devices found"));
+        assert_eq!(select_device(&devices, None).unwrap().0.id, "id-1");
+    }
+
+    #[test]
+    fn exact_matches_take_priority_and_partial_matches_are_case_insensitive() {
+        let devices = [
+            device(Some("OpenBlink-1234"), "AA:BB:CC:DD:EE:01", "host-id-1"),
+            device(Some("OpenBlink"), "AA:BB:CC:DD:EE:02", "host-id-2"),
+        ];
+        for (selector, id) in [
+            ("OPENBLINK", "host-id-2"),
+            ("BLINK-12", "host-id-1"),
+            ("aa:bb:cc:dd:ee:01", "host-id-1"),
+            ("cc:dd:ee:02", "host-id-2"),
+            ("HOST-ID-2", "host-id-2"),
+        ] {
+            assert_eq!(select_device(&devices, Some(selector)).unwrap().0.id, id);
+        }
+        for selector in ["Other", "aa:bb:cc:dd:ee:00"] {
+            assert!(select_device(&devices, Some(selector))
+                .unwrap_err()
+                .to_string()
+                .contains("no OpenBlink device matched"));
+        }
+        assert_eq!(devices[0].0.display_address(), "AA:BB:CC:DD:EE:01");
+    }
+
+    #[test]
+    fn ambiguous_selection_lists_matching_devices() {
+        let devices = [
+            device(Some("OpenBlink"), "AA:BB:CC:DD:EE:01", "id-1"),
+            device(Some("OpenBlink"), ZERO_ADDRESS, "id-2"),
+        ];
+        for selector in [None, Some("Blink"), Some("OpenBlink")] {
+            let error = select_device(&devices, selector).unwrap_err().to_string();
+            assert!(
+                error.contains("multiple OpenBlink devices matched"),
+                "{error}"
+            );
+            assert!(error.contains("OpenBlink (AA:BB:CC:DD:EE:01)"), "{error}");
+            assert!(error.contains("OpenBlink (id-2)"), "{error}");
+        }
+    }
+
+    #[test]
+    fn uses_id_for_devices_without_an_address() {
+        let devices = [device(None, ZERO_ADDRESS, "ABC-123")];
+        assert_eq!(devices[0].0.display_address(), "ABC-123");
+        for selector in ["abc-123", "bc-12"] {
+            assert_eq!(
+                select_device(&devices, Some(selector)).unwrap().0.id,
+                "ABC-123"
+            );
+        }
+        assert!(select_device(&devices, Some(ZERO_ADDRESS)).is_err());
+    }
+
+    #[test]
+    fn selects_only_supported_program_write_types() {
+        for flags in [
+            CharPropFlags::WRITE,
+            CharPropFlags::WRITE | CharPropFlags::WRITE_WITHOUT_RESPONSE,
+        ] {
+            assert!(matches!(
+                program_write_type(flags).unwrap(),
+                WriteType::WithResponse
+            ));
+        }
+        assert!(matches!(
+            program_write_type(CharPropFlags::WRITE_WITHOUT_RESPONSE).unwrap(),
+            WriteType::WithoutResponse
         ));
-        assert!(!matches_selector(
-            None,
-            "AA:BB:CC:DD:EE:FF",
-            Some("aa:bb:cc:dd:ee:00")
-        ));
+        for flags in [CharPropFlags::empty(), CharPropFlags::NOTIFY] {
+            assert!(program_write_type(flags)
+                .unwrap_err()
+                .to_string()
+                .contains("does not support writes"));
+        }
+    }
+
+    #[tokio::test]
+    async fn bounds_backend_operations() {
+        let err = bounded(
+            Duration::ZERO,
+            "finish a backend operation",
+            std::future::pending::<btleplug::Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out after 0ns"));
     }
 }

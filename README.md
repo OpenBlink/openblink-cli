@@ -104,14 +104,14 @@ openblink console
 openblink scan [--timeout <seconds>]   # default: 10
 ```
 
-Scans for the full timeout and lists every OpenBlink device found. All other
-BLE commands stop scanning as soon as the target device is discovered, so they
-usually connect in well under a second.
+Scans all available Bluetooth adapters for the discovery window and lists the
+OpenBlink devices found. Other BLE commands use the same window before
+selecting a device, so a later exact match or an ambiguous match isn't missed.
 
 ### `blink`
 
 ```sh
-openblink blink <file.rb> [--device <name|address>] [--slot <1|2>] [--no-ext-ops] [--no-optimize]
+openblink blink <file.rb> [--device <name|address|id>] [--slot <1|2>] [--no-ext-ops] [--no-optimize]
 ```
 
 Compiles `<file.rb>`, transfers the bytecode in MTU-sized chunks, sends the
@@ -140,26 +140,28 @@ optimizations when diagnosing codegen issues.
 ### `console`
 
 ```sh
-openblink console [--device <name|address>]
+openblink console [--device <name|address|id>]
 ```
 
 ### `reset` / `reload`
 
 ```sh
-openblink reset [--device <name|address>] [--slot <1|2>]
-openblink reload [--device <name|address>]
+openblink reset [--device <name|address|id>] [--slot <1|2>]
+openblink reload [--device <name|address|id>]
 ```
 
 `reset` without `--slot` performs a full reboot; with a slot it resets that
-slot. `reload` issues a reLoad, recycling the mruby/c VM while keeping the BLE
-connection alive.
+slot. `reload` issues a reLoad to recycle the mruby/c VM. The CLI attempts to
+disconnect after either command.
 
 ### Global options
 
-- `--device <name|address>` — select a device by name substring or address.
-  When omitted, the first discovered OpenBlink device is used.
-- `--timeout <seconds>` — maximum time to scan for devices (default: 10).
-  Commands other than `scan` return as soon as the target device is found.
+- `--device <name|address|id>` — case-insensitive selection. Exact matches take
+  priority over substring matches, and ambiguous matches are rejected. Omit
+  this option only when one device is found. When a platform does not report a
+  Bluetooth address, `scan` shows the device ID instead.
+- `--timeout <seconds>` — discovery window (default: 10). Commands scan across
+  Bluetooth adapters before selecting a device.
 - `-v`, `-vv`, `-vvv` — increase logging verbosity (info, debug, trace).
 - `--version` — print the CLI version and the bundled mruby (`mrbc`) version.
 - `--help` — print help for the CLI or a subcommand.

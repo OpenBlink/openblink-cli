@@ -134,7 +134,54 @@ jobs:
           Compress-Archive -Path $staging -DestinationPath "$staging.zip"
           "ASSET=$staging.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Verify archive
+      - name: Verify extracted archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          extract_dir=$(mktemp -d)
+          trap 'rm -rf -- "$extract_dir"' EXIT
+          tar xzf "$ASSET" -C "$extract_dir"
+          root="$extract_dir/${ASSET%.tar.gz}"
+          for file in openblink README.md LICENSE licenses/README.md licenses/mruby/LICENSE \
+            licenses/mruby/LEGAL licenses/mruby/mruby-compiler-LICENSE licenses/prism/LICENSE.md; do
+            if [ ! -f "$root/$file" ]; then
+              echo "::error::$ASSET is missing $file"
+              exit 1
+            fi
+          done
+          version=$("$root/openblink" --version)
+          grep -Fx 'mrbc: mruby 4.1.1' <<< "$version"
+          "$root/openblink" --help
+
+      - name: Verify extracted archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $extractDir = [System.IO.Directory]::CreateTempSubdirectory()
+          try {
+            Expand-Archive -LiteralPath $env:ASSET -DestinationPath $extractDir.FullName
+            $root = Join-Path $extractDir.FullName ([System.IO.Path]::GetFileNameWithoutExtension($env:ASSET))
+            $files = @(
+              'openblink.exe', 'README.md', 'LICENSE', 'licenses/README.md', 'licenses/mruby/LICENSE',
+              'licenses/mruby/LEGAL', 'licenses/mruby/mruby-compiler-LICENSE', 'licenses/prism/LICENSE.md'
+            )
+            foreach ($file in $files) {
+              if (-not (Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) {
+                throw "$env:ASSET is missing $file"
+              }
+            }
+            $binary = Join-Path $root 'openblink.exe'
+            $version = & $binary --version
+            if ($LASTEXITCODE -ne 0 -or $version -cnotcontains 'mrbc: mruby 4.1.1') {
+              throw "Unexpected compiler version in $env:ASSET : $version"
+            }
+            & $binary --help
+            if ($LASTEXITCODE -ne 0) { throw "--help failed for $env:ASSET" }
+          } finally {
+            Remove-Item -LiteralPath $extractDir.FullName -Recurse -Force
+          }
+
+      - name: Verify archive size
         shell: bash
         run: |
           size=$(wc -c < "$ASSET")
@@ -182,7 +229,22 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: |
-          sha256sum openblink-cli-* > checksums-sha256.txt
+          prefix="openblink-cli-${GITHUB_REF_NAME}"
+          archives=(
+            "$prefix-x86_64-unknown-linux-gnu.tar.gz"
+            "$prefix-aarch64-unknown-linux-gnu.tar.gz"
+            "$prefix-x86_64-apple-darwin.tar.gz"
+            "$prefix-aarch64-apple-darwin.tar.gz"
+            "$prefix-x86_64-pc-windows-msvc.zip"
+            "$prefix-aarch64-pc-windows-msvc.zip"
+          )
+          for archive in "${archives[@]}"; do
+            if [ ! -f "$archive" ]; then
+              echo "::error::Missing release archive $archive"
+              exit 1
+            fi
+          done
+          sha256sum "${archives[@]}" > checksums-sha256.txt
           cat checksums-sha256.txt
       - name: List release files
         run: ls -la dist
