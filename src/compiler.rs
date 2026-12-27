@@ -7,6 +7,13 @@ use thiserror::Error;
 pub enum CompileError {
     #[error("input source is empty")]
     EmptyInput,
+    #[error("{filename}:{line}:{column}: source contains raw control byte 0x{byte:02x} (would truncate Prism lexer input)")]
+    RawControlByte {
+        filename: String,
+        line: usize,
+        column: usize,
+        byte: u8,
+    },
     #[error("{0}")]
     Mruby(String),
     #[error("internal compiler error: mruby returned invalid bytecode output")]
@@ -97,6 +104,21 @@ pub fn compile_ruby(
         return Err(CompileError::EmptyInput);
     }
 
+    let bytes = source.as_bytes();
+    if let Some(offset) = bytes
+        .iter()
+        .position(|byte| matches!(byte, 0x00 | 0x04 | 0x1a))
+    {
+        let mut lines = bytes[..offset].split(|&byte| byte == b'\n');
+        let column = lines.next_back().unwrap_or_default().len() + 1;
+        return Err(CompileError::RawControlByte {
+            filename: filename.to_owned(),
+            line: lines.count() + 1,
+            column,
+            byte: bytes[offset],
+        });
+    }
+
     let c_filename =
         CString::new(filename).unwrap_or_else(|_| CString::new("(input)").expect("valid cstring"));
 
@@ -175,6 +197,25 @@ mod tests {
             compile_ruby("1 + 1\n", "test.rb", CompileOptions::default()).expect("should compile");
         assert!(bytes.starts_with(b"RITE"), "output must be a RITE binary");
         assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn rejects_raw_prism_eof_bytes_with_byte_column() {
+        for byte in [0x00, 0x04, 0x1a] {
+            let source = format!("puts 1\r\nputs '値' {}\r\nputs )\r\n", char::from(byte));
+            let error = compile_ruby(&source, "test.rb", CompileOptions::default()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("test.rb:2:12: source contains raw control byte 0x{byte:02x} (would truncate Prism lexer input)")
+            );
+        }
+    }
+
+    #[test]
+    fn compiles_escaped_control_bytes() {
+        let source = r#"puts "\0\x04\x1a""#;
+        let bytes = compile_ruby(source, "test.rb", CompileOptions::default()).unwrap();
+        assert!(bytes.starts_with(b"RITE"));
     }
 
     #[test]

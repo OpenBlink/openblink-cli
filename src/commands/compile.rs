@@ -46,6 +46,9 @@ fn resolve_destination(input: &Path, output: &Path) -> Result<PathBuf> {
 
     match output.canonicalize() {
         Ok(destination) => {
+            if !fs::metadata(&destination)?.is_file() {
+                bail!("output path '{}' is not a regular file", output.display());
+            }
             if same_file::is_same_file(input, &destination)? {
                 bail!("input and output refer to the same file; refusing to overwrite the source");
             }
@@ -85,4 +88,27 @@ fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<()> {
     }
     temporary.persist(destination)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_removes_temporary_file_when_persist_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("output.mrb");
+        fs::create_dir(&destination).unwrap();
+
+        let error = write_atomic(&destination, b"bytecode").unwrap_err();
+        assert!(error.downcast_ref::<tempfile::PersistError>().is_some());
+        drop(error);
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>(),
+            [destination]
+        );
+    }
 }

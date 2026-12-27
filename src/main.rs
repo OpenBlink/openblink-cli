@@ -3,8 +3,6 @@ mod cli;
 mod commands;
 mod compiler;
 
-use std::time::Duration;
-
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
@@ -45,15 +43,16 @@ fn main() -> Result<()> {
         // All other commands talk to the device over BLE.
         other => {
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(run_ble(other, Duration::from_secs(cli.timeout)))
+            runtime.block_on(run_ble(other))
         }
     }
 }
 
-async fn run_ble(command: Command, timeout: Duration) -> Result<()> {
+async fn run_ble(command: Command) -> Result<()> {
     match command {
-        Command::Scan => commands::scan::run(timeout).await,
+        Command::Scan(discovery) => commands::scan::run(discovery.timeout()).await,
         Command::Blink {
+            discovery,
             file,
             device,
             slot,
@@ -64,7 +63,7 @@ async fn run_ble(command: Command, timeout: Duration) -> Result<()> {
                 &file,
                 device.as_deref(),
                 slot,
-                timeout,
+                discovery.timeout(),
                 compiler::CompileOptions {
                     no_ext_ops,
                     no_optimize,
@@ -72,11 +71,17 @@ async fn run_ble(command: Command, timeout: Duration) -> Result<()> {
             )
             .await
         }
-        Command::Console { device } => commands::console::run(device.as_deref(), timeout).await,
-        Command::Reset { device, slot } => {
-            commands::reset::run(device.as_deref(), slot, timeout).await
+        Command::Console { discovery, device } => {
+            commands::console::run(device.as_deref(), discovery.timeout()).await
         }
-        Command::Reload { device } => commands::reload::run(device.as_deref(), timeout).await,
+        Command::Reset {
+            discovery,
+            device,
+            slot,
+        } => commands::reset::run(device.as_deref(), slot, discovery.timeout()).await,
+        Command::Reload { discovery, device } => {
+            commands::reload::run(device.as_deref(), discovery.timeout()).await
+        }
         Command::Compile { .. } => unreachable!("compile is handled synchronously"),
     }
 }

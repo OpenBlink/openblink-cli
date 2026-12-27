@@ -241,18 +241,77 @@ fn compile_reports_input_errors_and_recovers_on_next_invocation() {
 }
 
 #[test]
-fn compile_cleans_up_temporary_output_when_replacement_fails() {
+fn compile_rejects_directory_output() {
     let dir = tempfile::tempdir().unwrap();
     let destination = dir.path().join("output.mrb");
     fs::create_dir(&destination).unwrap();
     fs::write(dir.path().join("input.rb"), "puts 1").unwrap();
-    assert_error(
+    let error = assert_error(
         openblink(dir.path(), &["compile", "input.rb", "-o", "output.mrb"]),
         1,
         "output.mrb",
     );
+    assert!(error.contains("is not a regular file"), "{error}");
     assert!(destination.is_dir());
     assert_no_temporary_files(dir.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_rejects_fifo_output_without_blocking() {
+    use std::os::unix::fs::FileTypeExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("output.mrb");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(dir.path().join("input.rb"), "puts 1").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_openblink"))
+        .current_dir(dir.path())
+        .args(["compile", "input.rb", "-o", "output.mrb"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("compile blocked on a FIFO output path");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_error(
+        child.wait_with_output().unwrap(),
+        1,
+        "is not a regular file",
+    );
+    assert!(fifo.metadata().unwrap().file_type().is_fifo());
+    assert_no_temporary_files(dir.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn compile_accepts_symlink_to_regular_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.mrb");
+    let link = dir.path().join("output.mrb");
+    fs::write(dir.path().join("input.rb"), "puts 1").unwrap();
+    fs::write(&target, "old output").unwrap();
+    std::os::unix::fs::symlink("target.mrb", &link).unwrap();
+
+    assert_success(openblink(
+        dir.path(),
+        &["compile", "input.rb", "-o", "output.mrb"],
+    ));
+    assert_rite(&target);
+    assert_eq!(link.read_link().unwrap(), Path::new("target.mrb"));
 }
 
 #[test]
@@ -289,6 +348,64 @@ fn invalid_slots_are_clap_errors_before_reading_or_discovering() {
         assert!(output.stdout.is_empty(), "{output:?}");
         assert_error(output, 2, "invalid value '3' for '--slot <SLOT>'");
     }
+}
+
+#[test]
+fn timeout_is_only_accepted_after_ble_subcommands() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["compile", "missing.rb", "--timeout", "0"][..],
+        &["--timeout", "0", "scan"][..],
+    ] {
+        let output = openblink(dir.path(), args);
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_error(output, 2, "unexpected argument '--timeout'");
+    }
+    for flags in [&["--help"][..], &["compile", "--help"][..]] {
+        let help = assert_success(openblink(dir.path(), flags));
+        assert!(!help.contains("--timeout"), "{help}");
+    }
+    for command in ["scan", "blink", "console", "reset", "reload"] {
+        let help = assert_success(openblink(dir.path(), &[command, "--help"]));
+        assert!(help.contains("--timeout"), "{help}");
+        assert!(help.contains("[default: 10]"), "{help}");
+        if command == "reset" {
+            assert!(help.contains("Reset slot 1 or 2"), "{help}");
+        }
+    }
+}
+
+#[test]
+fn compile_rejects_raw_prism_eof_bytes_and_accepts_escaped_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("control.rb");
+    let destination = dir.path().join("control.mrb");
+    for byte in [0x00, 0x04, 0x1a] {
+        let source = format!("puts 1\r\n{}\r\nputs )\r\n", char::from(byte));
+        fs::write(&input, source).unwrap();
+        assert_error(
+            openblink(dir.path(), &["compile", "control.rb"]),
+            1,
+            &format!("control.rb:2:1: source contains raw control byte 0x{byte:02x}"),
+        );
+        assert!(!destination.exists());
+    }
+    fs::write(&input, r#"puts "\0\x04\x1a""#).unwrap();
+    assert_success(openblink(dir.path(), &["compile", "control.rb"]));
+    assert_rite(&destination);
+}
+
+#[test]
+fn blink_rejects_raw_nul_before_ble() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("control.rb"), b"puts 1\n\0\nputs )\n").unwrap();
+    let output = openblink(dir.path(), &["blink", "control.rb"]);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_error(
+        output,
+        1,
+        "control.rb:2:1: source contains raw control byte 0x00",
+    );
 }
 
 #[test]
