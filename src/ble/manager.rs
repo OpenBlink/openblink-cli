@@ -8,21 +8,22 @@
 //! notification flow described by `openblink-webide`
 //! (`public_html/js/ble-protocol.js`).
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::future::Future;
+use std::hash::Hash;
 use std::ops::AsyncFnOnce;
 use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use btleplug::api::{
-    Central, CentralState, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
-    ScanFilter, ValueNotification, WriteType,
+    Central, CentralEvent, CentralState, CharPropFlags, Characteristic, Manager as _,
+    Peripheral as _, ScanFilter, ValueNotification, WriteType,
 };
-use btleplug::platform::{Adapter, Manager, Peripheral};
-use futures::future::join_all;
+use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
+use futures::future::{join_all, FutureExt};
 use futures::stream::{Stream, StreamExt};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, Instant};
 use uuid::Uuid;
 
 use super::protocol;
@@ -85,6 +86,13 @@ async fn scan_adapter(
         bail!("Bluetooth adapter is powered off");
     }
 
+    let mut events = bounded(
+        OPERATION_TIMEOUT,
+        "open the BLE event stream",
+        adapter.events(),
+    )
+    .await?;
+    discard_queued_events(&mut events)?;
     let result = async {
         bounded(
             OPERATION_TIMEOUT,
@@ -94,13 +102,16 @@ async fn scan_adapter(
             }),
         )
         .await?;
-        sleep(duration).await;
-        bounded(
+        let observed = collect_sightings(events.map(advertised_device), sleep(duration)).await?;
+        let peripherals = bounded(
             OPERATION_TIMEOUT,
             "read scan results",
             adapter.peripherals(),
         )
-        .await
+        .await?;
+        Ok(peripherals
+            .into_iter()
+            .filter(|peripheral| observed.contains(&peripheral.id())))
     }
     .await;
     let cleanup = bounded(OPERATION_TIMEOUT, "stop BLE scan", adapter.stop_scan()).await;
@@ -121,6 +132,54 @@ async fn scan_adapter(
         .into_iter()
         .flatten()
         .collect())
+}
+
+fn discard_queued_events(events: &mut (impl Stream + Unpin)) -> Result<()> {
+    // BlueZ prepends synthesized discovery and service events for cached devices.
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    while let Some(event) = events.next().now_or_never() {
+        if event.is_none() {
+            bail!("the BLE event stream ended before scanning");
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out draining events queued before scanning");
+        }
+    }
+    Ok(())
+}
+
+fn advertised_device(event: CentralEvent) -> Option<PeripheralId> {
+    match event {
+        CentralEvent::DeviceDiscovered(id)
+        | CentralEvent::DeviceUpdated(id)
+        | CentralEvent::ServicesAdvertisement { id, .. }
+        | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+        | CentralEvent::ServiceDataAdvertisement { id, .. } => Some(id),
+        // For already-known BlueZ devices, RSSI property changes can be the
+        // only scan event. BlueZ's read_rssi API does not emit this event.
+        #[cfg(target_os = "linux")]
+        CentralEvent::RssiUpdate { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
+async fn collect_sightings<Id: Eq + Hash>(
+    events: impl Stream<Item = Option<Id>>,
+    end_of_scan: impl Future<Output = ()>,
+) -> Result<HashSet<Id>> {
+    tokio::pin!(events, end_of_scan);
+    let mut observed = HashSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut end_of_scan => return Ok(observed),
+            event = events.next() => match event {
+                Some(Some(id)) => { observed.insert(id); }
+                Some(None) => {}
+                None => bail!("the BLE event stream ended during scanning"),
+            },
+        }
+    }
 }
 
 async fn describe_openblink(peripheral: Peripheral) -> Option<(DeviceInfo, Peripheral)> {
@@ -554,6 +613,43 @@ mod tests {
             select_device(&unique, Some("board-1")).unwrap().0.rssi,
             Some(-80)
         );
+    }
+
+    #[tokio::test]
+    async fn scan_collects_live_ids_but_discards_pre_scan_events() {
+        let (sender, mut events) = futures::channel::mpsc::unbounded();
+        sender.unbounded_send(Some("cached")).unwrap();
+        discard_queued_events(&mut events).unwrap();
+
+        for event in [None, Some("live"), Some("live")] {
+            sender.unbounded_send(event).unwrap();
+        }
+        let (finished, end_of_scan) = futures::channel::oneshot::channel();
+        let mut finished = Some(finished);
+        let mut count = 0;
+        let events = events.inspect(|_| {
+            count += 1;
+            if count == 3 {
+                finished.take().unwrap().send(()).unwrap();
+            }
+        });
+        let observed = collect_sightings(events, async { end_of_scan.await.unwrap() })
+            .await
+            .unwrap();
+        assert_eq!(observed, HashSet::from(["live"]));
+    }
+
+    #[tokio::test]
+    async fn scan_reports_a_closed_event_stream() {
+        let mut events = futures::stream::empty::<Option<&str>>();
+        assert!(discard_queued_events(&mut events)
+            .unwrap_err()
+            .to_string()
+            .contains("ended before"));
+        let err = collect_sightings(events, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ended during"));
     }
 
     #[test]
